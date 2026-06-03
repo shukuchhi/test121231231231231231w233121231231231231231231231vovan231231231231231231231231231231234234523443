@@ -125,6 +125,25 @@ def check_adb_devices() -> bool:
     return len(devs) > 0
 
 
+# ── ОЖИДАНИЕ ДЕВАЙСА ПОСЛЕ РЕБУТА ─────────────
+
+def wait_for_device(serial: str, timeout: int = 180, poll_interval: int = 5) -> bool:
+    """
+    Ждёт появления устройства в adb devices после ребута эмулятора.
+    Возвращает True если устройство появилось, False если таймаут.
+    """
+    print(f"[ADB] ⏳ Жду появления {serial} (макс {timeout}с)...")
+    t0 = time.time()
+    while (time.time() - t0) < timeout:
+        if is_online(serial):
+            elapsed = time.time() - t0
+            print(f"[ADB] ✅ {serial} появился ({elapsed:.0f}с)")
+            return True
+        time.sleep(poll_interval)
+    print(f"[ADB] ❌ {serial} не появился за {timeout}с")
+    return False
+
+
 # ── ГЛАВНОЕ: БЕЗОПАСНЫЙ ADB-ВЫЗОВ ─────────────
 
 def adb(serial: str, *args: str, timeout: int = 20, retries: int = 4) -> None:

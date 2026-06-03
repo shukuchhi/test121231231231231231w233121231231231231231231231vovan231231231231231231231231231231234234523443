@@ -34,6 +34,10 @@ TIMEOUT_DEFAULT = 600
 TIMEOUT_EMAIL_VERIFICATION = 600
 REBOOT_WAIT_TIME = 120
 
+# Лимит подряд-неудач (защита от бесконечного loop of death)
+MAX_CONSECUTIVE_FAILURES = 5
+COOLDOWN_AFTER_MAX_FAILURES = 300  # 5 минут паузы
+
 
 # ==============================================================================
 
@@ -66,7 +70,7 @@ from modules.gamebot3 import run as game3
 
 # ═══ УТИЛИТЫ ═══
 from utils.vpn_manager import ensure_vpn
-from utils.adb_helper import restart_adb_server, is_online
+from utils.adb_helper import restart_adb_server, is_online, wait_for_device
 
 
 # ==============================================================================
@@ -267,7 +271,11 @@ def kill_specific_process(target_index):
         print(f"[KILLER ERROR] {e}")
 
 
-def restart_ldplayer(index=0):
+def restart_ldplayer(index=0, serial=None):
+    """
+    Перезагружает эмулятор и ЖДЁТ пока ADB снова увидит устройство.
+    Возвращает True если эмулятор ожил, False если таймаут.
+    """
     print(f"\n[SYSTEM] >>> ПЕРЕЗАГРУЗКА ЭМУЛЯТОРА (INDEX: {index}) <<<")
     try:
         subprocess.run(f'"{LDCONSOLE_EXE}" quit --index {index}', shell=True, timeout=5)
@@ -282,9 +290,29 @@ def restart_ldplayer(index=0):
         subprocess.Popen(cmd, shell=True)
     except Exception as e:
         print(f"[ERROR] Не удалось запустить: {e}")
+        return False
+
     print(f"[SYSTEM] Ждем загрузку ({REBOOT_WAIT_TIME} сек)...")
     time.sleep(REBOOT_WAIT_TIME)
-    print("[SYSTEM] Готово.")
+
+    # ═══ ЖДЁМ ПОЯВЛЕНИЯ УСТРОЙСТВА В ADB ═══
+    if serial:
+        if wait_for_device(serial, timeout=120, poll_interval=5):
+            print(f"[SYSTEM] ✅ Эмулятор {serial} ожил и ADB подключён")
+            return True
+        else:
+            # Последняя попытка — рестарт ADB-сервера
+            print(f"[SYSTEM] ⚠️ Устройство не появилось, рестарт ADB...")
+            restart_adb_server()
+            time.sleep(5)
+            if is_online(serial):
+                print(f"[SYSTEM] ✅ {serial} появился после рестарта ADB")
+                return True
+            print(f"[SYSTEM] ❌ Эмулятор {serial} так и не появился в ADB")
+            return False
+    else:
+        print("[SYSTEM] Готово (serial не указан, проверка ADB пропущена).")
+        return True
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -307,12 +335,42 @@ def try_adb_recovery(serial: str, script_name: str) -> bool:
     print(f"[ADB-RECOVERY] 🔄 Рестарт ADB-сервера...")
     restart_adb_server()
 
-    time.sleep(3)
-    if is_online(serial):
+    # Даём время — ждём до 30 секунд
+    if wait_for_device(serial, timeout=30, poll_interval=3):
         print(f"[ADB-RECOVERY] ✅ {serial} восстановлен!")
         return True
 
     print(f"[ADB-RECOVERY] ❌ {serial} всё ещё оффлайн, нужен ребут эмулятора")
+    return False
+
+
+def full_recovery(serial: str, emulator_index: int, script_name: str) -> bool:
+    """
+    Полная процедура восстановления:
+    1. Попытка восстановить ADB (без ребута)
+    2. Если не помогло — ребут эмулятора + ожидание ADB
+    3. Проверка что устройство реально живо перед return
+
+    Возвращает True если устройство готово к работе.
+    """
+    # Шаг 1: пробуем мягко
+    if try_adb_recovery(serial, script_name):
+        return True
+
+    # Шаг 2: ребут эмулятора
+    print(f"[FULL-RECOVERY] Ребут эмулятора {serial} (index={emulator_index})...")
+    reboot_ok = restart_ldplayer(emulator_index, serial=serial)
+
+    if not reboot_ok:
+        print(f"[FULL-RECOVERY] ❌ Эмулятор не ожил после ребута!")
+        return False
+
+    # Шаг 3: финальная проверка
+    if is_online(serial):
+        print(f"[FULL-RECOVERY] ✅ {serial} готов к работе")
+        return True
+
+    print(f"[FULL-RECOVERY] ❌ {serial} не отвечает")
     return False
 
 
@@ -443,16 +501,41 @@ def main():
     ]
 
     cycle_count = 0
+    consecutive_failures = 0  # Счётчик подряд-неудач
+
     while True:
         cycle_count += 1
         print(f"\n>>> ЦИКЛ {cycle_count} <<<")
         restart_cycle_needed = False
+
+        # ═══ ПРОВЕРКА: не застряли ли в loop of death? ═══
+        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+            print(f"\n[LOOP-GUARD] ❌ {consecutive_failures} сбоев подряд!")
+            print(f"[LOOP-GUARD] Полный ребут эмулятора + пауза {COOLDOWN_AFTER_MAX_FAILURES}с...")
+            send_telegram_alert(
+                args.serial, "LOOP GUARD",
+                f"{consecutive_failures} сбоев подряд — принудительный ребут + пауза",
+                custom_header="🔥 <b>LOOP OF DEATH DETECTED</b>"
+            )
+            restart_ldplayer(emulator_index, serial=args.serial)
+            time.sleep(COOLDOWN_AFTER_MAX_FAILURES)
+            consecutive_failures = 0
+            continue
 
         # ═══ VPN ═══
         region = get_region()
         if not ensure_vpn(region):
             time.sleep(30)
             continue
+
+        # ═══ ПРОВЕРКА ADB ПЕРЕД НАЧАЛОМ ЦИКЛА ═══
+        if not is_online(args.serial):
+            print(f"[PRE-CHECK] {args.serial} оффлайн перед началом цикла!")
+            if not full_recovery(args.serial, emulator_index, "Pre-cycle check"):
+                print("[PRE-CHECK] Не удалось восстановить ADB, повтор...")
+                consecutive_failures += 1
+                time.sleep(30)
+                continue
 
         # ------------------------------------------------------------------
         # 1a. ACCOUNT CREATION (особая обработка сбоя)
@@ -467,20 +550,30 @@ def main():
 
         if not success:
             print("[FAIL] Сбой в Account Creation.")
-            print("[RECOVERY] Запускаем смену аккаунта (без перезапуска эмулятора)...")
+            consecutive_failures += 1
 
-            # ═══ ADB-восстановление ═══
-            try_adb_recovery(args.serial, "Account Creation")
+            # ═══ ПОЛНОЕ ВОССТАНОВЛЕНИЕ (ADB → ребут если надо → ожидание) ═══
+            if not full_recovery(args.serial, emulator_index, "Account Creation"):
+                print("[RECOVERY] ❌ Устройство мёртво, следующий цикл попробует ребут")
+                continue
 
-            run_script_safe(
+            print("[RECOVERY] Запускаем смену аккаунта...")
+            change_ok = run_script_safe(
                 change_accounts, "Emergency Change (Account Creation)",
                 args.serial, TIMEOUT_CHANGE_ACCOUNTS
             )
 
-            print("[RECOVERY] Рестарт цикла.")
-            continue  # <-- просто идём на следующий цикл
+            if not change_ok:
+                print("[RECOVERY] ❌ Смена аккаунта тоже упала!")
+                # Не пытаемся бесконечно — идём на следующий цикл,
+                # loop guard сработает если это повторится
+                continue
+
+            print("[RECOVERY] ✅ Рестарт цикла.")
+            continue
 
         time.sleep(2)
+        consecutive_failures = 0  # Сброс — Account Creation прошёл
 
         # ------------------------------------------------------------------
         # 1b. ОСТАЛЬНЫЕ СКРИПТЫ (с ADB-восстановлением)
@@ -497,16 +590,22 @@ def main():
 
             if not success:
                 print(f"[FAIL] Сбой в {script_name}. Восстановление...")
+                consecutive_failures += 1
 
-                # ═══ ADB-восстановление ═══
-                if not try_adb_recovery(args.serial, script_name):
-                    restart_ldplayer(emulator_index)
+                # ═══ ПОЛНОЕ ВОССТАНОВЛЕНИЕ ═══
+                if not full_recovery(args.serial, emulator_index, script_name):
+                    print("[RECOVERY] ❌ Устройство мёртво")
+                    restart_cycle_needed = True
+                    break
 
                 print("[RECOVERY] Аварийная смена аккаунта...")
-                run_script_safe(
+                change_ok = run_script_safe(
                     change_accounts, "Emergency Change",
                     args.serial, TIMEOUT_CHANGE_ACCOUNTS
                 )
+
+                if not change_ok:
+                    print("[RECOVERY] ❌ Смена аккаунта тоже упала!")
 
                 print("[RECOVERY] Рестарт цикла.")
                 restart_cycle_needed = True
@@ -536,15 +635,22 @@ def main():
 
                 if not success:
                     print(f"[FAIL] Сбой в {script_name}. Восстановление...")
+                    consecutive_failures += 1
 
-                    if not try_adb_recovery(args.serial, script_name):
-                        restart_ldplayer(emulator_index)
+                    # ═══ ПОЛНОЕ ВОССТАНОВЛЕНИЕ ═══
+                    if not full_recovery(args.serial, emulator_index, script_name):
+                        print("[RECOVERY] ❌ Устройство мёртво")
+                        restart_cycle_needed = True
+                        break
 
                     print("[RECOVERY] Аварийная смена аккаунта...")
-                    run_script_safe(
+                    change_ok = run_script_safe(
                         change_accounts, "Emergency Change",
                         args.serial, TIMEOUT_CHANGE_ACCOUNTS
                     )
+
+                    if not change_ok:
+                        print("[RECOVERY] ❌ Смена аккаунта тоже упала!")
 
                     print("[RECOVERY] Рестарт цикла.")
                     restart_cycle_needed = True
@@ -577,13 +683,9 @@ def main():
                     custom_header=header_text
                 )
 
-                # ═══ ADB-восстановление перед ребутом ═══
+                # ═══ ПОЛНОЕ ВОССТАНОВЛЕНИЕ перед попыткой ═══
                 if not is_online(args.serial):
-                    restart_adb_server()
-                    time.sleep(3)
-
-                if not is_online(args.serial):
-                    restart_ldplayer(emulator_index)
+                    full_recovery(args.serial, emulator_index, f"Email Recovery #{i}")
 
                 if run_script_safe(
                     email_recovery, f"Email Recovery #{i}",
@@ -608,17 +710,15 @@ def main():
 
             if not recovery_success:
                 print("[FATAL] Восстановление не удалось.")
+                consecutive_failures += 1
                 send_telegram_alert(
                     args.serial, "Email Verification FATAL",
                     "Все попытки (2/2) провалены. Создаем новый аккаунт."
                 )
 
-                # ═══ ADB-восстановление перед ребутом ═══
+                # ═══ ПОЛНОЕ ВОССТАНОВЛЕНИЕ ═══
                 if not is_online(args.serial):
-                    restart_adb_server()
-                    time.sleep(3)
-                if not is_online(args.serial):
-                    restart_ldplayer(emulator_index)
+                    full_recovery(args.serial, emulator_index, "Email FATAL")
 
                 run_script_safe(
                     change_accounts, "Failed Acc Change",
@@ -636,9 +736,11 @@ def main():
         )
 
         if not success:
-            # ═══ ADB-восстановление перед ребутом ═══
-            if not try_adb_recovery(args.serial, "Change Accounts"):
-                restart_ldplayer(emulator_index)
+            consecutive_failures += 1
+            # ═══ ПОЛНОЕ ВОССТАНОВЛЕНИЕ ═══
+            full_recovery(args.serial, emulator_index, "Change Accounts")
+        else:
+            consecutive_failures = 0  # Цикл завершён успешно
 
         print(f"\n>>> ЦИКЛ {cycle_count} ЗАВЕРШЕН <<<")
         time.sleep(10)
